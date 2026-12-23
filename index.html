@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Naruto Shippuuden — Idle RPG</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&family=VT323&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Top Resource Bar -->
+    <header class="topbar">
+      <div class="res-pill" title="Ryo"><span class="res-ico">🪙</span><span id="res-ryo">0</span></div>
+      <div class="res-pill" title="EXP"><span class="res-ico">📘</span><span id="res-exp">0</span></div>
+      <div class="res-pill" title="Gems"><span class="res-ico">💎</span><span id="res-gems">0</span></div>
+      <div class="res-pill" title="Summon Scrolls"><span class="res-ico">📜</span><span id="res-scrolls">0</span></div>
+      <button id="btn-mute" class="icon-btn" title="Mute/Unmute">🔊</button>
+    </header>
+
+    <!-- Main Tab Views -->
+    <main class="content">
+      <!-- BATTLE TAB -->
+      <section id="tab-battle" class="tab-view active">
+        <div class="stage-header">
+          <div>
+            <div class="stage-title" id="stage-title">Stage 1-1 · Konoha Gates</div>
+            <div class="stage-sub" id="stage-sub">Power: <strong id="team-power">0</strong> · Prestige <span id="hud-prestige">0</span></div>
+          </div>
+          <div class="stage-badges">
+            <span id="mode-badge" class="badge badge-stage">STAGE</span>
+            <button id="btn-speed" class="mini-btn">1x</button>
+            <button id="btn-auto" class="mini-btn on">AUTO</button>
+          </div>
+        </div>
+
+        <!-- Synergy Strip -->
+        <div class="synergy-strip" id="battle-synergies"></div>
+
+        <!-- Real-Time Auto-Battle Canvas -->
+        <div class="canvas-wrap">
+          <canvas id="battle-canvas" width="420" height="290"></canvas>
+          <div id="ult-cutin" class="ult-cutin hidden">
+            <img id="ult-cutin-img" src="" alt="Ultimate" />
+            <div class="ult-cutin-text">
+              <div id="ult-cutin-hero" class="ult-hero"></div>
+              <div id="ult-cutin-skill" class="ult-skill"></div>
+            </div>
+          </div>
+          <div id="battle-banner" class="battle-banner hidden"></div>
+        </div>
+
+        <!-- Wave & Controls Bar -->
+        <div class="battle-controls">
+          <div class="wave-info" id="wave-info">Wave 1/3</div>
+          <div class="ctrl-btns">
+            <button id="btn-prev-stage" class="mini-btn" title="Previous Stage">◀</button>
+            <button id="btn-offline" class="mini-btn gold">⏱ IDLE</button>
+            <button id="btn-boss-toggle" class="mini-btn orange">RETRY</button>
+          </div>
+        </div>
+
+        <!-- Active 5-Slot Party Chakra / Ult Bar -->
+        <div class="party-hud" id="party-hud"></div>
+
+        <!-- Compact Battle Log -->
+        <div class="battle-log" id="battle-log">
+          <div class="log-line">Welcome to Konoha! Your team is battling automatically.</div>
+        </div>
+      </section>
+
+      <!-- HEROES TAB -->
+      <section id="tab-heroes" class="tab-view">
+        <div class="panel-box">
+          <div class="panel-title">
+            <span>ACTIVE PARTY (5 MAX)</span>
+            <span class="sub-hint" id="party-count">5/5</span>
+          </div>
+          <div id="party-slots" class="party-slots"></div>
+          <div id="hero-synergies" class="synergy-strip compact"></div>
+        </div>
+
+        <div class="panel-box">
+          <div class="panel-title">
+            <span>SHINOBI ROSTER</span>
+            <span class="sub-hint">Tap hero to inspect & upgrade</span>
+          </div>
+          <div id="hero-grid" class="hero-grid"></div>
+        </div>
+      </section>
+
+      <!-- SUMMON TAB -->
+      <section id="tab-summon" class="tab-view">
+        <div class="banner-tabs">
+          <button class="banner-tab active" data-banner="standard">Standard</button>
+          <button class="banner-tab" data-banner="rateup">Rate-Up UR</button>
+          <button class="banner-tab" data-banner="gear">Gear Forge</button>
+        </div>
+
+        <div id="summon-panel" class="panel-box summon-panel"></div>
+      </section>
+
+      <!-- TOWER TAB -->
+      <section id="tab-tower" class="tab-view">
+        <div class="panel-box tower-card">
+          <div class="pixel-heading">INFINITE NINJA TOWER</div>
+          <p class="muted-text">Climb floor by floor against elite bosses for massive Gems, Scrolls & Ninja Ore!</p>
+          <div class="tower-floor-badge">
+            <div class="tf-label">CURRENT FLOOR</div>
+            <div class="tf-num" id="tower-floor-num">1</div>
+            <div class="tf-power" id="tower-rec-power">Rec. Power: 1,500</div>
+          </div>
+          <div class="tower-rewards" id="tower-rewards"></div>
+          <button id="btn-start-tower" class="big-btn orange full">⚔ CHALLENGE FLOOR</button>
+        </div>
+        <div class="panel-box">
+          <div class="panel-title"><span>TOWER MILESTONES</span></div>
+          <div id="tower-milestones" class="milestone-list"></div>
+        </div>
+      </section>
+
+      <!-- VILLAGE TAB (Prestige / Season / Guild) -->
+      <section id="tab-village" class="tab-view">
+        <div class="panel-box">
+          <div class="panel-title"><span>PRESTIGE · WILL OF FIRE</span><span id="prestige-lv" class="sub-hint">Lv. 0</span></div>
+          <div class="muted-text" id="prestige-desc"></div>
+          <div class="prestige-stats" id="prestige-stats"></div>
+          <button id="btn-prestige" class="big-btn gold full">🔥 PRESTIGE RESET (+25% ALL STATS)</button>
+        </div>
+
+        <div class="panel-box">
+          <div class="panel-title"><span>GUILD · <span id="guild-name">Leaf Will of Fire</span></span><span id="guild-lv" class="sub-hint">Lv. 1</span></div>
+          <div class="guild-actions" id="guild-actions"></div>
+        </div>
+
+        <div class="panel-box">
+          <div class="panel-title"><span>SEASON MISSIONS</span></div>
+          <div id="season-missions" class="mission-list"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Navigation -->
+    <nav class="bottom-nav">
+      <button class="nav-btn active" data-tab="battle"><span class="nav-ico">⚔</span><span>Battle</span></button>
+      <button class="nav-btn" data-tab="heroes"><span class="nav-ico">🥷</span><span>Heroes</span></button>
+      <button class="nav-btn" data-tab="summon"><span class="nav-ico">📜</span><span>Summon</span></button>
+      <button class="nav-btn" data-tab="tower"><span class="nav-ico">🗼</span><span>Tower</span></button>
+      <button class="nav-btn" data-tab="village"><span class="nav-ico">🏯</span><span>Village</span></button>
+    </nav>
+
+    <!-- Modal Overlay -->
+    <div id="modal-overlay" class="modal-overlay hidden">
+      <div class="modal-box" id="modal-box">
+        <button id="modal-close" class="modal-close">✕</button>
+        <div id="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Toast -->
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
