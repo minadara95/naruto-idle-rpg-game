@@ -1,4 +1,6 @@
 // Real-Time Auto-Battle Engine (Canvas 2D, Retro Pixel Style)
+// Upgraded with full on-field character movement, dash trails, jumps,
+// traveling projectiles, shadow clones, and signature jutsu choreography.
 import {
   HERO_MAP,
   RARITY_META,
@@ -25,20 +27,25 @@ export class BattleEngine {
     this.ctx = canvas.getContext("2d");
     this.ctx.imageSmoothingEnabled = false;
     this.getState = getState;
-    this.cb = callbacks; // { onLog, onBanner, onCutin, onHudUpdate, onWaveEnd, onReward }
+    this.cb = callbacks;
 
     this.mode = "stage"; // "stage" | "tower"
     this.wave = 1;
     this.maxWaves = 3;
-    this.running = true;
     this.pausedTimer = 0;
     this.shake = 0;
     this.time = 0;
+    this.flashAlpha = 0;
+    this.flashColor = "#fff";
 
     this.allies = [];
     this.enemies = [];
+    this.projectiles = [];
+    this.clones = [];      // Shadow Clones / Wood Clones / Decoys
+    this.groundZones = []; // 8 Trigrams, Earth Wall, Wood Prison, Kamui vortex, etc.
     this.effects = [];
     this.particles = [];
+    this.afterimages = [];
     this.floats = [];
     this.buffPartyAtkTimer = 0;
 
@@ -78,8 +85,29 @@ export class BattleEngine {
     this.spawnEncounter(true);
   }
 
+  makeMotion() {
+    return {
+      state: "idle", // idle | dash | jump_slam | spin | return | cast
+      timer: 0,
+      dur: 0.4,
+      startX: 0,
+      startY: 0,
+      targetX: 0,
+      targetY: 0,
+      jumpH: 0,
+      spinAng: 0,
+      scaleX: 1,
+      scaleY: 1,
+      tilt: 0,
+      onHit: null,
+      hitFired: false,
+      recoilX: 0,
+      phase: Math.random() * Math.PI * 2,
+      ghostTimer: 0,
+    };
+  }
+
   syncAllies() {
-    // Called when party or upgrades change; refreshes ally roster cleanly
     const state = this.getState();
     const slotCoords = this.getAllySlots();
     this.allies = state.party.slice(0, 5).map((heroId, idx) => {
@@ -97,9 +125,9 @@ export class BattleEngine {
         rarity: hero.rarity,
         baseX: pos.x,
         baseY: pos.y,
-        x: pos.x,
+        x: pos.x - (existing ? 0 : 45), // slide in from left on first spawn
         y: pos.y,
-        lunge: 0,
+        z: 0, // vertical jump height above ground
         maxHp: stats.hp,
         hp: existing ? Math.round(stats.hp * hpRatio) : stats.hp,
         shield: existing ? existing.shield : 0,
@@ -111,34 +139,38 @@ export class BattleEngine {
         pen: stats.pen,
         heal: stats.heal,
         chakra: existing ? existing.chakra : 30 + idx * 8,
-        atkTimer: 0.4 + Math.random() * 0.5,
-        cd1: 2.2 + Math.random() * 1.2,
-        cd2: 4.5 + Math.random() * 2.0,
+        atkTimer: 0.45 + Math.random() * 0.55,
+        cd1: 2.0 + Math.random() * 1.4,
+        cd2: 4.0 + Math.random() * 2.0,
         hitFlash: 0,
         burnTimer: 0,
         dead: false,
+        auraColor: null,
+        auraTimer: 0,
+        orbColor: null,
+        orbTimer: 0,
+        motion: this.makeMotion(),
       };
     });
   }
 
   getAllySlots() {
-    // 2 frontline (Tank/Melee) + 3 backline (Ranged/Support)
     return [
-      { x: 118, y: 168 }, // slot 0 (front top)
-      { x: 126, y: 226 }, // slot 1 (front bot)
-      { x: 64,  y: 152 }, // slot 2 (back top)
-      { x: 58,  y: 204 }, // slot 3 (back mid)
-      { x: 68,  y: 252 }, // slot 4 (back bot)
+      { x: 118, y: 168 },
+      { x: 128, y: 228 },
+      { x: 64,  y: 152 },
+      { x: 56,  y: 204 },
+      { x: 68,  y: 254 },
     ];
   }
 
   getEnemySlots() {
     return [
       { x: 300, y: 168 },
-      { x: 294, y: 226 },
+      { x: 292, y: 228 },
       { x: 356, y: 154 },
-      { x: 362, y: 204 },
-      { x: 352, y: 252 },
+      { x: 364, y: 204 },
+      { x: 350, y: 254 },
     ];
   }
 
@@ -147,9 +179,17 @@ export class BattleEngine {
     if (resetAllies || this.allies.length === 0) {
       this.allies = [];
       this.syncAllies();
-      this.allies.forEach(a => { a.hp = a.maxHp; a.shield = 0; a.dead = false; a.chakra = 35; });
+      this.allies.forEach((a, i) => {
+        a.hp = a.maxHp;
+        a.shield = 0;
+        a.dead = false;
+        a.chakra = 35 + i * 5;
+        a.x = -30 - i * 18;
+        a.y = a.baseY;
+        a.z = 0;
+        a.motion.state = "return";
+      });
     } else {
-      // Partial heal between waves
       this.allies.forEach(a => {
         if (!a.dead) {
           a.hp = Math.min(a.maxHp, a.hp + Math.round(a.maxHp * 0.18));
@@ -159,7 +199,12 @@ export class BattleEngine {
     }
 
     this.effects = [];
+    this.projectiles = [];
+    this.clones = [];
+    this.groundZones = [];
+    this.afterimages = [];
     this.buffPartyAtkTimer = 0;
+
     const isTower = this.mode === "tower";
     const levelIndex = isTower ? state.towerFloor * 2.2 : state.stage;
     this.maxWaves = isTower ? 1 : 3;
@@ -167,8 +212,8 @@ export class BattleEngine {
 
     const scale = Math.pow(1.21, levelIndex - 1) * (isTower ? 1.18 : 1.0);
     const enemySlots = this.getEnemySlots();
+    const count = isBossWave ? 4 : Math.min(5, 2 + this.wave);
 
-    const count = isBossWave ? 4 : Math.min(5, 2 + Math.floor(this.wave / 1) );
     this.enemies = [];
     for (let i = 0; i < count; i++) {
       const isBoss = isBossWave && i === 0;
@@ -178,7 +223,7 @@ export class BattleEngine {
       const atkMult = isBoss ? 1.45 : 0.85;
       const maxHp = Math.round(780 * scale * hpMult);
       const pos = enemySlots[i] || { x: 320, y: 190 };
-      this.enemies.push({
+      const e = {
         id: `e_${this.wave}_${i}`,
         name: isBoss ? `BOSS: ${t.name}` : t.name,
         side: "enemy",
@@ -186,9 +231,9 @@ export class BattleEngine {
         type: t,
         baseX: pos.x,
         baseY: pos.y,
-        x: pos.x,
+        x: 445 + i * 24, // enter dynamically from the right
         y: pos.y,
-        lunge: 0,
+        z: 0,
         maxHp,
         hp: maxHp,
         shield: 0,
@@ -198,13 +243,17 @@ export class BattleEngine {
         crit: isBoss ? 14 : 6,
         critDmg: 145,
         pen: isBoss ? 10 : 0,
-        atkTimer: 0.7 + Math.random() * 0.8,
+        atkTimer: 0.9 + Math.random() * 0.8,
         hitFlash: 0,
         burnTimer: 0,
         burnDmg: 0,
         dead: false,
-      });
+        motion: this.makeMotion(),
+      };
+      e.motion.state = "return";
+      this.enemies.push(e);
     }
+
     this.pausedTimer = 0.25;
     this.cb.onHudUpdate?.();
   }
@@ -216,12 +265,116 @@ export class BattleEngine {
     return true;
   }
 
+  // Movement Helpers
+  startDash(u, tx, ty, dur, onHit, opts = {}) {
+    const m = u.motion;
+    m.state = opts.spin ? "spin" : opts.jump ? "jump_slam" : "dash";
+    m.timer = 0;
+    m.dur = dur;
+    m.startX = u.x;
+    m.startY = u.y;
+    m.targetX = tx;
+    m.targetY = ty;
+    m.jumpH = opts.jumpH || (opts.jump ? 58 : 10);
+    m.onHit = onHit || null;
+    m.hitFired = false;
+    m.spinAng = 0;
+    m.ghostTimer = 0;
+    if (opts.orbColor) {
+      u.orbColor = opts.orbColor;
+      u.orbTimer = dur + 0.18;
+    }
+    this.spawnDust(u.x, u.baseY + 18, 5);
+  }
+
+  startCast(u, dur = 0.36, orbColor = null) {
+    const m = u.motion;
+    if (m.state !== "idle") return;
+    m.state = "cast";
+    m.timer = 0;
+    m.dur = dur;
+    m.scaleX = 1.18;
+    m.scaleY = 0.86;
+    if (orbColor) {
+      u.orbColor = orbColor;
+      u.orbTimer = dur + 0.12;
+    }
+  }
+
+  spawnProjectile(opts) {
+    const dx = opts.tx - opts.x;
+    const dy = opts.ty - opts.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const spd = opts.speed || 380;
+    this.projectiles.push({
+      x: opts.x,
+      y: opts.y,
+      tx: opts.tx,
+      ty: opts.ty,
+      vx: (dx / dist) * spd,
+      vy: (dy / dist) * spd,
+      life: dist / spd + 0.05,
+      color: opts.color || "#38bdf8",
+      kind: opts.kind || "orb", // orb | fireball | shuriken | kunai | lion | beetle | amaterasu
+      size: opts.size || 10,
+      rot: 0,
+      onHit: opts.onHit || null,
+      target: opts.target || null,
+      side: opts.side || "ally",
+    });
+  }
+
+  spawnClone(u, tx, ty, delay, tint, onHit) {
+    this.clones.push({
+      heroId: u.id,
+      x: u.x,
+      y: u.y,
+      startX: u.x,
+      startY: u.y,
+      tx,
+      ty,
+      delay,
+      timer: 0,
+      dur: 0.34,
+      tint: tint || "rgba(255,200,120,0.75)",
+      hitFired: false,
+      onHit,
+    });
+    this.spawnBurst(u.x, u.y, "#f1f5f9", 7);
+  }
+
+  spawnGroundZone(kind, x, y, life, color, radius = 44) {
+    this.groundZones.push({ kind, x, y, life, maxLife: life, color, radius });
+  }
+
+  spawnDust(x, y, count = 4) {
+    for (let i = 0; i < count; i++) {
+      this.particles.push({
+        x: x + (Math.random() - 0.5) * 16,
+        y: y + (Math.random() - 0.5) * 6,
+        vx: (Math.random() - 0.5) * 45,
+        vy: -12 - Math.random() * 25,
+        g: 40,
+        color: "rgba(226,214,195,0.7)",
+        size: 3 + Math.floor(Math.random() * 3),
+        life: 0.25 + Math.random() * 0.18,
+      });
+    }
+  }
+
   update(dt, rawDt) {
     this.time += rawDt;
-    if (this.shake > 0) this.shake = Math.max(0, this.shake - rawDt * 18);
+    if (this.shake > 0) this.shake = Math.max(0, this.shake - rawDt * 20);
+    if (this.flashAlpha > 0) this.flashAlpha = Math.max(0, this.flashAlpha - rawDt * 2.4);
     if (this.buffPartyAtkTimer > 0) this.buffPartyAtkTimer = Math.max(0, this.buffPartyAtkTimer - dt);
 
-    // Update particles & floating text
+    // Afterimages
+    this.afterimages = this.afterimages.filter(g => {
+      g.life -= rawDt;
+      return g.life > 0;
+    });
+
+    // Particles & floats
     this.particles = this.particles.filter(p => {
       p.life -= dt;
       p.x += p.vx * dt;
@@ -231,17 +384,81 @@ export class BattleEngine {
     });
     this.floats = this.floats.filter(f => {
       f.life -= rawDt;
-      f.y -= 28 * rawDt;
+      f.y -= 30 * rawDt;
       return f.life > 0;
     });
     this.effects = this.effects.filter(fx => {
       fx.life -= rawDt;
-      if (fx.moveTo) {
-        fx.x += (fx.tx - fx.x) * Math.min(1, rawDt * 9);
-        fx.y += (fx.ty - fx.y) * Math.min(1, rawDt * 9);
-      }
       return fx.life > 0;
     });
+    this.groundZones = this.groundZones.filter(z => {
+      z.life -= rawDt;
+      return z.life > 0;
+    });
+
+    // Update projectiles
+    this.projectiles = this.projectiles.filter(p => {
+      p.rot += dt * 16;
+      if (p.target && !p.target.dead) {
+        const dx = p.target.x - p.x;
+        const dy = p.target.y - p.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const spd = Math.hypot(p.vx, p.vy);
+        p.vx = (dx / dist) * spd;
+        p.vy = (dy / dist) * spd;
+        if (dist < 18) {
+          p.onHit?.();
+          return false;
+        }
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.life -= dt;
+      // Trail sparkles
+      if (Math.random() < 0.7) {
+        this.particles.push({
+          x: p.x,
+          y: p.y,
+          vx: (Math.random() - 0.5) * 30,
+          vy: (Math.random() - 0.5) * 30,
+          g: 0,
+          color: p.color,
+          size: p.kind === "fireball" ? 4 : 2,
+          life: 0.16,
+        });
+      }
+      if (p.life <= 0) {
+        p.onHit?.();
+        return false;
+      }
+      return true;
+    });
+
+    // Update Shadow Clones / Wood Clones
+    this.clones = this.clones.filter(c => {
+      if (c.delay > 0) {
+        c.delay -= dt;
+        return true;
+      }
+      c.timer += dt;
+      const t = Math.min(1, c.timer / c.dur);
+      if (t < 0.55) {
+        const p = t / 0.55;
+        const ease = 1 - Math.pow(1 - p, 2);
+        c.x = c.startX + (c.tx - c.startX) * ease;
+        c.y = c.startY + (c.ty - c.startY) * ease;
+      } else {
+        if (!c.hitFired) {
+          c.hitFired = true;
+          c.onHit?.();
+          this.spawnBurst(c.x, c.y, "#f8fafc", 8);
+        }
+      }
+      return c.timer < c.dur + 0.12;
+    });
+
+    // Update unit motion physics (even during short pause so entrances look smooth)
+    [...this.allies, ...this.enemies].forEach(u => this.updateUnitMotion(u, dt, rawDt));
 
     if (this.pausedTimer > 0) {
       this.pausedTimer -= rawDt;
@@ -262,20 +479,24 @@ export class BattleEngine {
 
     const state = this.getState();
 
-    // Update Allies
+    // Ally AI & Actions
     aliveAllies.forEach(u => {
       if (u.hitFlash > 0) u.hitFlash -= rawDt;
-      if (u.lunge > 0) u.lunge = Math.max(0, u.lunge - rawDt * 5);
-      u.x = u.baseX + u.lunge * 48;
+      if (u.auraTimer > 0) u.auraTimer -= dt;
+      if (u.orbTimer > 0) u.orbTimer -= dt;
       u.chakra = Math.min(100, u.chakra + dt * 4.5);
 
-      if (state.autoUlt && u.chakra >= 100) {
+      const busy = u.motion.state === "dash" || u.motion.state === "jump_slam" || u.motion.state === "spin";
+
+      if (state.autoUlt && u.chakra >= 100 && !busy) {
         this.castUltimate(u);
         return;
       }
 
       u.cd1 -= dt;
       u.cd2 -= dt;
+      if (busy) return;
+
       if (u.cd2 <= 0) {
         const sk = u.hero.skills[1];
         u.cd2 = sk.cd;
@@ -291,37 +512,57 @@ export class BattleEngine {
 
       u.atkTimer -= dt * (u.spd / 100);
       if (u.atkTimer <= 0) {
-        u.atkTimer = 1.25;
+        u.atkTimer = 1.3;
         const target = this.pickTarget(aliveEnemies);
-        if (target) {
-          u.lunge = u.role === "melee" || u.role === "tank" ? 1 : 0.35;
-          u.chakra = Math.min(100, u.chakra + 12);
-          this.dealDamage(u, target, 1.0, u.role === "ranged" ? "bolt" : "slash");
+        if (!target) return;
+        u.chakra = Math.min(100, u.chakra + 12);
+
+        if (u.role === "melee" || u.role === "tank") {
+          // Physically dash across the field to engage the enemy!
+          this.startDash(u, target.x - 30, target.y, 0.38, () => {
+            if (!target.dead) this.dealDamage(u, target, 1.0, "slash");
+          });
+        } else {
+          // Ranged/Support steps back slightly and throws a kunai/chakra bolt!
+          this.startCast(u, 0.28, u.hero.color);
+          u.motion.recoilX = -9;
+          this.spawnProjectile({
+            x: u.x + 14,
+            y: u.y - 4,
+            tx: target.x,
+            ty: target.y,
+            target,
+            color: u.hero.color,
+            kind: u.id === "shino" ? "beetle" : "kunai",
+            size: 7,
+            speed: 390,
+            onHit: () => {
+              if (!target.dead) this.dealDamage(u, target, 1.0, "bolt");
+            },
+          });
         }
       }
     });
 
-    // Update Enemies
+    // Enemy AI & Actions
     aliveEnemies.forEach(e => {
       if (e.hitFlash > 0) e.hitFlash -= rawDt;
-      if (e.lunge > 0) e.lunge = Math.max(0, e.lunge - rawDt * 5);
-      e.x = e.baseX - e.lunge * 46;
-
       if (e.burnTimer > 0) {
         e.burnTimer -= dt;
         if (Math.random() < dt * 2.2) {
           this.applyRawDamage(e, Math.max(1, e.burnDmg), false, "#fb923c");
         }
       }
+      if (e.motion.state === "dash" || e.motion.state === "jump_slam") return;
 
       e.atkTimer -= dt * (e.spd / 100);
       if (e.atkTimer <= 0) {
-        e.atkTimer = e.isBoss ? 1.55 : 1.75;
+        e.atkTimer = e.isBoss ? 1.65 : 1.9;
         const target = this.pickEnemyTarget(aliveAllies);
-        if (target) {
-          e.lunge = 0.8;
-          this.dealDamage(e, target, e.isBoss ? 1.2 : 1.0, "enemy_slash");
-        }
+        if (!target) return;
+        this.startDash(e, target.x + 30, target.y, e.isBoss ? 0.48 : 0.42, () => {
+          if (!target.dead) this.dealDamage(e, target, e.isBoss ? 1.2 : 1.0, "enemy_slash");
+        }, { jump: e.isBoss, jumpH: 26 });
       }
     });
 
@@ -332,15 +573,104 @@ export class BattleEngine {
     }
   }
 
+  updateUnitMotion(u, dt, rawDt) {
+    const m = u.motion;
+    if (u.dead) return;
+
+    // Ease squash & stretch back to normal
+    m.scaleX += (1 - m.scaleX) * Math.min(1, rawDt * 12);
+    m.scaleY += (1 - m.scaleY) * Math.min(1, rawDt * 12);
+    m.recoilX += (0 - m.recoilX) * Math.min(1, rawDt * 10);
+
+    if (m.state === "dash" || m.state === "jump_slam" || m.state === "spin") {
+      m.timer += dt;
+      const p = Math.min(1, m.timer / m.dur);
+      const easeOut = 1 - Math.pow(1 - p, 2);
+
+      u.x = m.startX + (m.targetX - m.startX) * easeOut;
+      u.y = m.startY + (m.targetY - m.startY) * easeOut;
+      u.z = Math.sin(p * Math.PI) * m.jumpH;
+      m.tilt = (u.side === "ally" ? 1 : -1) * 0.22 * (1 - p);
+
+      if (m.state === "spin") {
+        m.spinAng += dt * 32;
+      }
+
+      // Spawn ghost afterimages during high-speed movement
+      m.ghostTimer -= rawDt;
+      if (m.ghostTimer <= 0 && p < 0.9) {
+        m.ghostTimer = 0.04;
+        this.afterimages.push({
+          side: u.side,
+          id: u.id,
+          type: u.type,
+          isBoss: u.isBoss,
+          x: u.x,
+          y: u.y - u.z,
+          life: 0.18,
+          maxLife: 0.18,
+        });
+      }
+
+      if (p >= 0.72 && !m.hitFired) {
+        m.hitFired = true;
+        m.scaleX = 1.28;
+        m.scaleY = 0.76;
+        if (m.jumpH > 28) this.spawnDust(u.x, u.y + 18, 9);
+        m.onHit?.();
+      }
+      if (p >= 1) {
+        m.state = "return";
+        m.timer = 0;
+        m.tilt = 0;
+        m.spinAng = 0;
+        u.z = 0;
+      }
+      return;
+    }
+
+    if (m.state === "return") {
+      const dx = u.baseX - u.x;
+      const dy = u.baseY - u.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 2) {
+        u.x = u.baseX;
+        u.y = u.baseY;
+        u.z = 0;
+        m.state = "idle";
+      } else {
+        const spd = Math.min(1, dt * 8.5);
+        u.x += dx * spd;
+        u.y += dy * spd;
+        u.z = Math.abs(Math.sin(this.time * 18 + m.phase)) * 4;
+        m.tilt = dx > 0 ? 0.08 : -0.08;
+        if (Math.random() < dt * 7) this.spawnDust(u.x, u.y + 18, 1);
+      }
+      return;
+    }
+
+    if (m.state === "cast") {
+      m.timer += dt;
+      if (m.timer >= m.dur) m.state = "idle";
+    }
+
+    // Idle patrol / breathing footwork — every character moves alive on the field!
+    const swayAmp = u.role === "melee" ? 5.5 : u.role === "tank" ? 3 : 4;
+    const targetX = u.baseX + Math.sin(this.time * 2.2 + m.phase) * swayAmp + m.recoilX;
+    const targetY = u.baseY + Math.cos(this.time * 1.7 + m.phase) * 2.2;
+    u.x += (targetX - u.x) * Math.min(1, rawDt * 10);
+    u.y += (targetY - u.y) * Math.min(1, rawDt * 10);
+    u.z = Math.abs(Math.sin(this.time * 4.2 + m.phase)) * 2.5;
+    m.tilt = Math.sin(this.time * 2.2 + m.phase) * 0.04;
+  }
+
   pickTarget(list) {
     if (!list.length) return null;
-    // Prefer frontline (lowest x)
     return list.slice().sort((a, b) => a.baseX - b.baseX)[0];
   }
 
   pickEnemyTarget(allies) {
     if (!allies.length) return null;
-    // Taunt/Tank preference
     const tank = allies.find(a => a.role === "tank");
     if (tank && Math.random() < 0.62) return tank;
     return allies[Math.floor(Math.random() * allies.length)];
@@ -350,16 +680,160 @@ export class BattleEngine {
     const aliveAllies = this.allies.filter(a => !a.dead);
     const aliveEnemies = this.enemies.filter(e => !e.dead);
     if (!aliveEnemies.length) return;
-
     u.chakra = Math.min(100, u.chakra + 16);
-    u.lunge = 0.7;
 
+    const primaryTarget = this.pickTarget(aliveEnemies);
+
+    // Signature Movement & Choreography by Hero + Skill!
+    if (sk.id === "naruto_s1") {
+      // Rasengan: fast dash with spinning cyan orb
+      this.startDash(u, primaryTarget.x - 26, primaryTarget.y, 0.42, () => {
+        if (!primaryTarget.dead) this.dealDamage(u, primaryTarget, sk.power, "rasengan");
+      }, { orbColor: "#38bdf8", jumpH: 14 });
+      this.cb.onLog?.(`${u.name} charges with ${sk.name}!`);
+      return;
+    }
+
+    if (sk.id === "naruto_s2") {
+      // Shadow Clone Jutsu: spawn 3 dashing clones hitting enemies from different angles
+      this.startCast(u, 0.4, "#fbbf24");
+      for (let i = 0; i < 3; i++) {
+        const t = aliveEnemies[i % aliveEnemies.length];
+        this.spawnClone(u, t.x - 22, t.y + (i - 1) * 14, i * 0.09, "rgba(255,165,0,0.8)", () => {
+          if (!t.dead) this.dealDamage(u, t, sk.power, "clone");
+        });
+      }
+      this.cb.onLog?.(`${u.name} summons Shadow Clones!`);
+      return;
+    }
+
+    if (sk.id === "sasuke_s1" || sk.id === "kakashi_s1") {
+      // Chidori / Lightning Blade: ultra-fast lightning dash!
+      this.startDash(u, primaryTarget.x - 20, primaryTarget.y, 0.30, () => {
+        if (!primaryTarget.dead) this.dealDamage(u, primaryTarget, sk.power, "chidori");
+      }, { orbColor: "#e0f2fe", jumpH: 8 });
+      this.cb.onLog?.(`${u.name} slashes with ${sk.name}!`);
+      return;
+    }
+
+    if (sk.id === "sasuke_s2") {
+      // Fireball Jutsu: step back & launch giant traveling fireball
+      this.startCast(u, 0.42, "#ff6b1a");
+      u.motion.recoilX = -16;
+      this.spawnProjectile({
+        x: u.x + 18,
+        y: u.y - 4,
+        tx: 320,
+        ty: 196,
+        color: "#ff6b1a",
+        kind: "fireball",
+        size: 19,
+        speed: 310,
+        onHit: () => {
+          this.shake = Math.max(this.shake, 5);
+          aliveEnemies.forEach(t => {
+            if (!t.dead) {
+              this.dealDamage(u, t, sk.power, "fireball");
+              t.burnTimer = 4.0;
+              t.burnDmg = Math.round(u.atk * 0.35);
+            }
+          });
+        },
+      });
+      this.cb.onLog?.(`${u.name} breathes ${sk.name}!`, "crit");
+      return;
+    }
+
+    if (sk.id === "sakura_s1") {
+      // Cherry Blossom Clash: high leap and ground-shattering slam!
+      this.startDash(u, primaryTarget.x - 24, primaryTarget.y, 0.52, () => {
+        this.shake = Math.max(this.shake, 7);
+        this.spawnGroundZone("shockwave", primaryTarget.x, primaryTarget.y + 12, 0.45, "#f472b6", 62);
+        aliveEnemies.slice(0, 2).forEach(t => {
+          if (!t.dead) this.dealDamage(u, t, sk.power, "sakura");
+        });
+      }, { jump: true, jumpH: 68 });
+      this.cb.onLog?.(`${u.name} leaps for ${sk.name}!`);
+      return;
+    }
+
+    if (sk.id === "kiba_s1") {
+      // Fang Over Fang: spinning tornado drill across enemies!
+      this.startDash(u, primaryTarget.x + 18, primaryTarget.y, 0.48, () => {
+        aliveEnemies.slice(0, 2).forEach(t => {
+          if (!t.dead) this.dealDamage(u, t, sk.power, "fang");
+        });
+      }, { spin: true, orbColor: "#fde68a", jumpH: 18 });
+      this.cb.onLog?.(`${u.name} spins with ${sk.name}!`);
+      return;
+    }
+
+    if (sk.id === "hinata_s2") {
+      // 8 Trigrams 64 Palms: glowing trigram circle under feet + rapid AoE pulse!
+      this.startDash(u, primaryTarget.x - 36, primaryTarget.y, 0.50, () => {
+        this.spawnGroundZone("trigram", u.x, u.y + 12, 0.85, "#60a5fa", 58);
+        aliveEnemies.forEach(t => {
+          if (!t.dead) this.dealDamage(u, t, sk.power, "trigram");
+        });
+      }, { orbColor: "#60a5fa" });
+      this.cb.onLog?.(`${u.name} triggers ${sk.name}!`, "crit");
+      return;
+    }
+
+    if (sk.id === "shino_s1") {
+      // Parasitic Insects: beetle swarm flying to every enemy
+      this.startCast(u, 0.36, "#34d399");
+      aliveEnemies.forEach((t, i) => {
+        this.spawnProjectile({
+          x: u.x + 12,
+          y: u.y + (i - 1) * 10,
+          tx: t.x,
+          ty: t.y,
+          target: t,
+          color: "#34d399",
+          kind: "beetle",
+          size: 11,
+          speed: 280,
+          onHit: () => {
+            if (!t.dead) {
+              this.dealDamage(u, t, sk.power, "bugs");
+              t.burnTimer = 4.0;
+              t.burnDmg = Math.round(u.atk * 0.35);
+            }
+          },
+        });
+      });
+      this.cb.onLog?.(`${u.name} unleashes ${sk.name}!`);
+      return;
+    }
+
+    if (sk.id === "yamato_s1") {
+      // Wood Prison: timber cage snaps onto enemy!
+      this.startCast(u, 0.36, "#4ade80");
+      this.spawnGroundZone("wood_prison", primaryTarget.x, primaryTarget.y, 1.35, "#854d0e", 26);
+      this.dealDamage(u, primaryTarget, sk.power, "wood");
+      this.cb.onLog?.(`${u.name} traps enemy in ${sk.name}!`);
+      return;
+    }
+
+    if (sk.id === "yamato_s2") {
+      // Wood Clone beside Yamato
+      this.startCast(u, 0.32, "#4ade80");
+      this.spawnClone(u, u.x + 28, u.y + 8, 0, "rgba(161,98,7,0.8)", () => {});
+    }
+
+    if (sk.id === "kakashi_s2") {
+      this.spawnGroundZone("earth_wall", 160, 198, 1.4, "#a16207", 48);
+    }
+
+    // Generic fallback effects (heals, shields, remaining skills)
     if (sk.effect === "heal_party") {
+      this.startCast(u, 0.4, "#4ade80");
       const healAmt = Math.round(u.atk * sk.power * (1 + (u.heal || 0) / 100));
       aliveAllies.forEach(a => {
         a.hp = Math.min(a.maxHp, a.hp + healAmt);
+        this.spawnGroundZone("heal_ring", a.x, a.y + 14, 0.55, "#4ade80", 24);
         this.spawnFloat(a.x, a.y - 26, `+${healAmt}`, "#4ade80", false);
-        this.spawnBurst(a.x, a.y, "#4ade80", 7);
       });
       audio.heal();
       this.cb.onLog?.(`${u.name} casts ${sk.name} (+${healAmt} HP)`, "heal");
@@ -368,33 +842,16 @@ export class BattleEngine {
         const sh = Math.round(a.maxHp * sk.power);
         a.shield += sh;
         this.spawnFloat(a.x, a.y - 26, `SHD +${sh}`, "#7dd3fc", false);
-        this.spawnBurst(a.x, a.y, "#7dd3fc", 6);
       });
       this.cb.onLog?.(`${u.name} casts ${sk.name}! Party shielded.`, "heal");
     } else if (sk.effect === "shield_self") {
       const sh = Math.round(u.maxHp * sk.power);
       u.shield += sh;
       this.spawnFloat(u.x, u.y - 26, `SHD +${sh}`, "#7dd3fc", false);
-      this.spawnBurst(u.x, u.y, "#7dd3fc", 8);
-    } else if (sk.effect === "multi") {
-      const hits = sk.hits || 2;
-      for (let i = 0; i < hits; i++) {
-        const t = aliveEnemies[Math.floor(Math.random() * aliveEnemies.length)];
-        if (t) this.dealDamage(u, t, sk.power, sk.fx);
-      }
-      this.cb.onLog?.(`${u.name} uses ${sk.name}!`);
-    } else if (sk.effect === "aoe" || sk.effect === "aoe_burn") {
-      aliveEnemies.forEach(t => {
-        this.dealDamage(u, t, sk.power, sk.fx);
-        if (sk.effect === "aoe_burn") {
-          t.burnTimer = 4.0;
-          t.burnDmg = Math.round(u.atk * 0.35);
-        }
-      });
-      this.cb.onLog?.(`${u.name} casts ${sk.name}!`, "crit");
     } else {
-      const t = this.pickTarget(aliveEnemies);
-      if (t) this.dealDamage(u, t, sk.power, sk.fx);
+      this.startDash(u, primaryTarget.x - 28, primaryTarget.y, 0.4, () => {
+        if (!primaryTarget.dead) this.dealDamage(u, primaryTarget, sk.power, sk.fx);
+      }, { orbColor: u.hero.color });
       this.cb.onLog?.(`${u.name} hits with ${sk.name}!`);
     }
   }
@@ -407,39 +864,119 @@ export class BattleEngine {
     if (!aliveEnemies.length) return;
 
     audio.ult();
-    this.shake = 10;
+    this.shake = 12;
+    this.flashAlpha = 0.55;
+    this.flashColor = u.hero.color;
     this.cb.onCutin?.(u.hero.name, sk.name, sk.img);
     this.cb.onLog?.(`⚡ ${u.name}: ${sk.name.toUpperCase()}!`, "ult");
 
-    if (sk.effect === "aoe_buff") {
+    // Signature Ult Movement & Arena Effects
+    if (u.id === "naruto") {
+      // Nine-Tails Chakra Mode: golden aura + dash smash across center!
+      u.auraColor = "#ff8c00";
+      u.auraTimer = 6.0;
       this.buffPartyAtkTimer = 6.0;
+      this.startDash(u, 278, 198, 0.56, () => {
+        this.spawnGroundZone("shockwave", 310, 198, 0.65, "#ff8c00", 88);
+        aliveEnemies.forEach(t => { if (!t.dead) this.dealDamage(u, t, sk.power, "kyuubi", true); });
+      }, { jump: true, jumpH: 48, orbColor: "#fbbf24" });
+      return;
     }
-    if (sk.effect === "heal_and_smash") {
-      aliveAllies.forEach(a => {
-        const h = Math.round(a.maxHp * 0.25);
-        a.hp = Math.min(a.maxHp, a.hp + h);
-        this.spawnFloat(a.x, a.y - 26, `+${h}`, "#4ade80", false);
+
+    if (u.id === "sasuke") {
+      // Amaterasu: black flames ignite across every enemy!
+      this.startCast(u, 0.55, "#1e1b4b");
+      aliveEnemies.forEach(t => {
+        this.spawnGroundZone("amaterasu", t.x, t.y + 10, 1.5, "#1e1b4b", 28);
+        this.dealDamage(u, t, sk.power, "amaterasu", true);
+        t.burnTimer = 5.5;
+        t.burnDmg = Math.round(u.atk * 0.55);
       });
+      return;
     }
-    if (sk.effect === "shield_party") {
+
+    if (u.id === "kakashi") {
+      // Kamui: huge swirling dark vortex pulls enemies toward center!
+      this.startCast(u, 0.5, "#7e22ce");
+      this.spawnGroundZone("kamui", 322, 198, 1.2, "#9333ea", 64);
+      aliveEnemies.forEach(t => {
+        t.x = (t.x + 322) / 2;
+        t.y = (t.y + 198) / 2;
+        t.def = Math.max(5, Math.round(t.def * 0.72));
+        this.dealDamage(u, t, sk.power, "kamui", true);
+      });
+      return;
+    }
+
+    if (u.id === "sakura") {
+      // Shannaro! Punch: massive sky-high leap slam + party heal!
+      this.startDash(u, 290, 198, 0.64, () => {
+        this.shake = 14;
+        this.spawnGroundZone("shockwave", 300, 200, 0.65, "#f472b6", 92);
+        aliveEnemies.forEach(t => { if (!t.dead) this.dealDamage(u, t, sk.power, "sakura", true); });
+        aliveAllies.forEach(a => {
+          const h = Math.round(a.maxHp * 0.25);
+          a.hp = Math.min(a.maxHp, a.hp + h);
+          this.spawnGroundZone("heal_ring", a.x, a.y + 14, 0.6, "#4ade80", 26);
+          this.spawnFloat(a.x, a.y - 26, `+${h}`, "#4ade80", false);
+        });
+      }, { jump: true, jumpH: 88, orbColor: "#f472b6" });
+      return;
+    }
+
+    if (u.id === "yamato") {
+      // Wood Wall: huge timber shield dome + counter
+      this.spawnGroundZone("earth_wall", 162, 198, 1.8, "#4ade80", 62);
       aliveAllies.forEach(a => {
         const sh = Math.round(a.maxHp * 0.38);
         a.shield += sh;
         this.spawnFloat(a.x, a.y - 26, `WALL +${sh}`, "#4ade80", false);
       });
+      aliveEnemies.forEach(t => this.dealDamage(u, t, sk.power, "wood", true));
+      return;
     }
 
+    if (u.id === "hinata") {
+      // Twin Lion Fists: dual glowing blue lion energy projectiles!
+      this.startDash(u, 240, 198, 0.5, () => {
+        aliveEnemies.forEach(t => {
+          if (!t.dead) this.dealDamage(u, t, sk.power, "lions", true);
+        });
+      }, { orbColor: "#38bdf8" });
+      return;
+    }
+
+    if (u.id === "kiba") {
+      // Double Wolf Fang: spinning mega tornado straight across the enemy ranks!
+      this.startDash(u, 338, 198, 0.6, () => {
+        this.spawnGroundZone("shockwave", 320, 198, 0.5, "#fde68a", 72);
+        aliveEnemies.forEach(t => { if (!t.dead) this.dealDamage(u, t, sk.power, "fang", true); });
+      }, { spin: true, jumpH: 26, orbColor: "#fde68a" });
+      return;
+    }
+
+    // Shino or default Ult
+    this.startCast(u, 0.5, u.hero.color);
     aliveEnemies.forEach(t => {
-      this.dealDamage(u, t, sk.power, sk.fx, true);
-      if (sk.effect === "aoe_burn") {
-        t.burnTimer = 5.5;
-        t.burnDmg = Math.round(u.atk * 0.55);
-      }
-      if (sk.effect === "aoe_debuff") {
-        t.def = Math.max(5, Math.round(t.def * 0.72));
-      }
+      this.spawnProjectile({
+        x: u.x + 14,
+        y: u.y,
+        tx: t.x,
+        ty: t.y,
+        target: t,
+        color: "#34d399",
+        kind: "beetle",
+        size: 16,
+        speed: 310,
+        onHit: () => {
+          if (!t.dead) {
+            this.dealDamage(u, t, sk.power, "bugs", true);
+            t.burnTimer = 5.0;
+            t.burnDmg = Math.round(u.atk * 0.5);
+          }
+        },
+      });
     });
-    this.cb.onHudUpdate?.();
   }
 
   dealDamage(attacker, target, mult = 1.0, fxType = "slash", isUlt = false) {
@@ -453,8 +990,12 @@ export class BattleEngine {
     let dmg = Math.max(8, Math.round(atk * mult * dmgReduction * (0.9 + Math.random() * 0.2)));
     if (isCrit) dmg = Math.round(dmg * ((attacker.critDmg || 160) / 100));
 
-    // Spawn visual FX
-    this.spawnEffect(fxType, attacker.x, attacker.y, target.x, target.y, isUlt);
+    // Hit knockback recoil
+    target.motion.recoilX = target.side === "enemy" ? (isUlt ? 16 : 9) : -(isUlt ? 14 : 7);
+    target.motion.scaleX = 0.82;
+    target.motion.scaleY = 1.18;
+
+    this.spawnEffect(fxType, target.x, target.y, isUlt);
     if (isCrit || isUlt) {
       this.shake = Math.max(this.shake, isUlt ? 9 : 4);
       audio.hit(true);
@@ -475,13 +1016,13 @@ export class BattleEngine {
     }
     target.hp -= rem;
     target.hitFlash = 0.14;
-    this.spawnFloat(target.x + (Math.random() - 0.5) * 16, target.y - 26, isCrit ? `${dmg}!` : `${dmg}`, color, isCrit);
-    this.spawnBurst(target.x, target.y, color, isCrit ? 9 : 4);
+    this.spawnFloat(target.x + (Math.random() - 0.5) * 16, target.y - target.z - 26, isCrit ? `${dmg}!` : `${dmg}`, color, isCrit);
+    this.spawnBurst(target.x, target.y - target.z, color, isCrit ? 9 : 5);
 
     if (target.hp <= 0) {
       target.hp = 0;
       target.dead = true;
-      this.spawnBurst(target.x, target.y, "#f8fafc", 14);
+      this.spawnBurst(target.x, target.y, "#f8fafc", 16);
     }
   }
 
@@ -507,13 +1048,10 @@ export class BattleEngine {
       return;
     }
 
-    // Stage wave progression
     if (this.wave < this.maxWaves) {
       this.wave += 1;
-      const ryo = Math.round(90 * Math.pow(1.18, state.stage - 1));
-      const exp = Math.round(75 * Math.pow(1.17, state.stage - 1));
-      state.ryo += ryo;
-      state.exp += exp;
+      state.ryo += Math.round(90 * Math.pow(1.18, state.stage - 1));
+      state.exp += Math.round(75 * Math.pow(1.17, state.stage - 1));
       this.spawnEncounter(false);
     } else {
       const clearedStage = state.stage;
@@ -548,30 +1086,26 @@ export class BattleEngine {
     this.cb.onBanner?.("DEFEAT · RETRYING");
     this.cb.onLog?.("Party defeated! Upgrade heroes or equip gear.", "crit");
     this.pausedTimer = 1.5;
-    if (this.mode === "tower") {
-      this.mode = "stage";
-    }
+    if (this.mode === "tower") this.mode = "stage";
     this.wave = 1;
     setTimeout(() => this.spawnEncounter(true), 1200);
   }
 
-  spawnEffect(fx, x0, y0, x1, y1, isUlt) {
+  spawnEffect(fx, x, y, isUlt) {
     const colors = {
       rasengan: "#38bdf8", shuriken: "#7dd3fc", chidori: "#e0f2fe", lightning: "#60a5fa",
       fireball: "#ff6b1a", amaterasu: "#1e1b4b", wood: "#4ade80", earth: "#d97706",
       bugs: "#34d399", fang: "#fde68a", trigram: "#c084fc", lions: "#60a5fa",
-      kamui: "#7e22ce", kyuubi: "#ff5c00", sakura: "#f472b6", bolt: "#38bdf8",
+      kamui: "#9333ea", kyuubi: "#ff8c00", sakura: "#f472b6", bolt: "#38bdf8",
+      slash: "#f8fafc", enemy_slash: "#fb7185", clone: "#fbbf24",
     };
     this.effects.push({
       fx,
-      x: fx === "bolt" || fx === "fireball" || fx === "shuriken" ? x0 : x1,
-      y: fx === "bolt" || fx === "fireball" || fx === "shuriken" ? y0 : y1,
-      tx: x1,
-      ty: y1,
-      moveTo: fx === "bolt" || fx === "fireball" || fx === "shuriken",
+      x,
+      y,
       color: colors[fx] || "#fff",
-      life: isUlt ? 0.55 : 0.28,
-      maxLife: isUlt ? 0.55 : 0.28,
+      life: isUlt ? 0.52 : 0.24,
+      maxLife: isUlt ? 0.52 : 0.24,
       big: isUlt,
     });
   }
@@ -579,12 +1113,12 @@ export class BattleEngine {
   spawnBurst(x, y, color, count) {
     for (let i = 0; i < count; i++) {
       const ang = Math.random() * Math.PI * 2;
-      const spd = 40 + Math.random() * 110;
+      const spd = 45 + Math.random() * 120;
       this.particles.push({
         x, y,
         vx: Math.cos(ang) * spd,
         vy: Math.sin(ang) * spd - 35,
-        g: 180,
+        g: 185,
         color,
         size: 2 + Math.floor(Math.random() * 3),
         life: 0.25 + Math.random() * 0.25,
@@ -593,7 +1127,7 @@ export class BattleEngine {
   }
 
   spawnFloat(x, y, text, color, big) {
-    this.floats.push({ x, y, text, color, big, life: big ? 0.95 : 0.7 });
+    this.floats.push({ x, y, text, color, big, life: big ? 0.95 : 0.72 });
   }
 
   render() {
@@ -618,7 +1152,7 @@ export class BattleEngine {
     ctx.fillStyle = skyGrad;
     ctx.fillRect(0, 0, W, 140);
 
-    // Distant retro clouds / moon
+    // Clouds
     ctx.fillStyle = "rgba(255,255,255,0.18)";
     const cx1 = (this.time * 8) % (W + 80) - 40;
     const cx2 = (this.time * 5 + 210) % (W + 80) - 40;
@@ -627,7 +1161,7 @@ export class BattleEngine {
     ctx.fillRect(cx2, 44, 52, 12);
     ctx.fillRect(cx2 + 8, 36, 26, 10);
 
-    // Midground silhouettes (Konoha cliff / trees / mountains)
+    // Midground silhouettes
     ctx.fillStyle = chap.accent;
     for (let i = 0; i < 10; i++) {
       const mx = i * 48 - 10;
@@ -635,7 +1169,6 @@ export class BattleEngine {
       ctx.fillRect(mx, 130 - mh, 50, mh + 10);
     }
     if (chap.bg === "konoha") {
-      // Iconic stylized Hokage cliff faces
       ctx.fillStyle = "#8f6f4c";
       ctx.fillRect(70, 74, 280, 62);
       ctx.fillStyle = "#a98660";
@@ -653,53 +1186,83 @@ export class BattleEngine {
     ctx.fillRect(0, 132, W, H - 132);
     ctx.fillStyle = "rgba(0,0,0,0.22)";
     ctx.fillRect(0, 132, W, 6);
-    // Pixel lane stripes
     ctx.fillStyle = "rgba(255,255,255,0.06)";
     ctx.fillRect(0, 180, W, 2);
     ctx.fillRect(0, 232, W, 2);
 
-    // Sort units by Y for pseudo-depth
-    const allUnits = [...this.allies, ...this.enemies].sort((a, b) => a.baseY - b.baseY);
+    // Ground Zones (Trigram circle, shockwaves, heal rings, Amaterasu, Kamui)
+    this.groundZones.forEach(z => this.drawGroundZone(ctx, z));
+
+    // Afterimage dash ghosts
+    this.afterimages.forEach(g => {
+      const a = (g.life / g.maxLife) * 0.42;
+      ctx.save();
+      ctx.globalAlpha = a;
+      if (g.side === "ally") {
+        const img = getAvatar(g.id);
+        if (img.complete && img.naturalWidth > 0) ctx.drawImage(img, g.x - 19, g.y - 19, 38, 38);
+      } else {
+        ctx.fillStyle = g.type.body;
+        ctx.fillRect(g.x - 14, g.y - 18, 28, 36);
+      }
+      ctx.restore();
+    });
+
+    // Units sorted by ground Y
+    const allUnits = [...this.allies, ...this.enemies].sort((a, b) => a.y - b.y);
     allUnits.forEach(u => {
       if (u.dead) return;
       if (u.side === "ally") this.drawAlly(ctx, u);
       else this.drawEnemy(ctx, u);
     });
 
-    // Effects
+    // Shadow / Wood Clones
+    this.clones.forEach(c => {
+      if (c.delay > 0) return;
+      ctx.save();
+      ctx.globalAlpha = 0.72;
+      const img = getAvatar(c.heroId);
+      if (img.complete && img.naturalWidth > 0) ctx.drawImage(img, c.x - 18, c.y - 18, 36, 36);
+      ctx.strokeStyle = c.tint;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(c.x - 19, c.y - 19, 38, 38);
+      ctx.restore();
+    });
+
+    // Projectiles
+    this.projectiles.forEach(p => this.drawProjectile(ctx, p));
+
+    // Impact Effects
     this.effects.forEach(fx => {
       const a = fx.life / fx.maxLife;
       ctx.save();
       ctx.globalAlpha = Math.max(0, a);
-      const r = (fx.big ? 38 : 20) * (1.2 - a * 0.5);
+      const r = (fx.big ? 38 : 20) * (1.25 - a * 0.5);
       if (fx.fx === "chidori" || fx.fx === "lightning") {
         ctx.strokeStyle = "#e0f2fe";
         ctx.lineWidth = fx.big ? 4 : 2;
         ctx.beginPath();
         ctx.moveTo(fx.x - 16, fx.y - 26);
-        ctx.lineTo(fx.x + 4, fx.y - 8);
-        ctx.lineTo(fx.x - 6, fx.y + 6);
-        ctx.lineTo(fx.x + 14, fx.y + 20);
+        ctx.lineTo(fx.x + 6, fx.y - 6);
+        ctx.lineTo(fx.x - 8, fx.y + 8);
+        ctx.lineTo(fx.x + 14, fx.y + 22);
         ctx.stroke();
-      } else if (fx.fx === "kamui") {
-        ctx.strokeStyle = "#c084fc";
+      } else if (fx.fx === "slash" || fx.fx === "enemy_slash") {
+        ctx.strokeStyle = fx.color;
         ctx.lineWidth = 4;
         ctx.beginPath();
-        ctx.arc(fx.x, fx.y, r, 0, Math.PI * 2);
+        ctx.moveTo(fx.x - 18, fx.y - 18);
+        ctx.lineTo(fx.x + 18, fx.y + 18);
         ctx.stroke();
-        ctx.fillStyle = "#090412";
-        ctx.beginPath();
-        ctx.arc(fx.x, fx.y, r * 0.55, 0, Math.PI * 2);
-        ctx.fill();
       } else {
         ctx.fillStyle = fx.color;
         ctx.beginPath();
-        ctx.arc(fx.x, fx.y, r * 0.7, 0, Math.PI * 2);
+        ctx.arc(fx.x, fx.y, r * 0.65, 0, Math.PI * 2);
         ctx.fill();
         ctx.strokeStyle = "#fff";
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.arc(fx.x, fx.y, r * 0.45, 0, Math.PI * 2);
+        ctx.arc(fx.x, fx.y, r * 0.42, 0, Math.PI * 2);
         ctx.stroke();
       }
       ctx.restore();
@@ -710,6 +1273,14 @@ export class BattleEngine {
       ctx.fillStyle = p.color;
       ctx.fillRect(p.x, p.y, p.size, p.size);
     });
+
+    // Ultimate Screen Flash
+    if (this.flashAlpha > 0) {
+      ctx.fillStyle = this.flashColor;
+      ctx.globalAlpha = this.flashAlpha * 0.35;
+      ctx.fillRect(0, 0, W, H);
+      ctx.globalAlpha = 1;
+    }
 
     // Floating damage numbers
     this.floats.forEach(f => {
@@ -724,99 +1295,212 @@ export class BattleEngine {
     ctx.restore();
   }
 
+  drawGroundZone(ctx, z) {
+    const a = z.life / z.maxLife;
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, a);
+    if (z.kind === "shockwave" || z.kind === "heal_ring") {
+      const r = z.radius * (1.15 - a * 0.55);
+      ctx.strokeStyle = z.color;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.ellipse(z.x, z.y, r, r * 0.42, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (z.kind === "trigram") {
+      ctx.strokeStyle = z.color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(z.x, z.y, z.radius, z.radius * 0.45, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(z.x, z.y, z.radius * 0.6, z.radius * 0.28, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (z.kind === "wood_prison") {
+      ctx.fillStyle = "#713f12";
+      for (let i = -2; i <= 2; i++) {
+        ctx.fillRect(z.x + i * 9 - 2, z.y - 26, 4, 46);
+      }
+      ctx.fillRect(z.x - 22, z.y - 22, 44, 5);
+    } else if (z.kind === "earth_wall") {
+      ctx.fillStyle = z.color;
+      ctx.fillRect(z.x - 10, z.y - z.radius, 20, z.radius * 2);
+      ctx.strokeStyle = "#000";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(z.x - 10, z.y - z.radius, 20, z.radius * 2);
+    } else if (z.kind === "amaterasu") {
+      ctx.fillStyle = "#090412";
+      for (let i = 0; i < 4; i++) {
+        const fx = z.x + Math.sin(this.time * 12 + i * 2) * 10;
+        const fh = 18 + Math.cos(this.time * 16 + i) * 10;
+        ctx.fillRect(fx - 5, z.y - fh, 10, fh);
+      }
+    } else if (z.kind === "kamui") {
+      const r = z.radius * (0.6 + 0.4 * Math.sin(this.time * 10));
+      ctx.strokeStyle = "#c084fc";
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(z.x, z.y, r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = "#090412";
+      ctx.beginPath();
+      ctx.arc(z.x, z.y, r * 0.52, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  drawProjectile(ctx, p) {
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rot);
+    if (p.kind === "fireball") {
+      ctx.fillStyle = "#ff5500";
+      ctx.beginPath();
+      ctx.arc(0, 0, p.size, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#fde047";
+      ctx.beginPath();
+      ctx.arc(0, 0, p.size * 0.55, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (p.kind === "kunai") {
+      ctx.fillStyle = "#e2e8f0";
+      ctx.fillRect(-6, -2, 12, 4);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(-8, -3, 4, 6);
+    } else if (p.kind === "beetle") {
+      ctx.fillStyle = "#064e3b";
+      ctx.fillRect(-5, -4, 10, 8);
+      ctx.fillStyle = "#34d399";
+      ctx.fillRect(-2, -2, 4, 4);
+    } else {
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(0, 0, p.size * 0.7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
   drawAlly(ctx, u) {
-    const bob = Math.sin(this.time * 5 + u.baseY) * 2.5;
+    const m = u.motion;
     const x = Math.round(u.x);
-    const y = Math.round(u.y + bob);
+    const y = Math.round(u.y - u.z);
     const size = 40;
     const rm = RARITY_META[u.rarity] || RARITY_META.R;
 
-    // Ground shadow
+    // Ground shadow shrinks smoothly as hero jumps higher!
+    const shScale = Math.max(0.45, 1 - u.z / 120);
     ctx.fillStyle = "rgba(0,0,0,0.42)";
     ctx.beginPath();
-    ctx.ellipse(x, u.baseY + 20, 18, 6, 0, 0, Math.PI * 2);
+    ctx.ellipse(x, u.y + 20, 18 * shScale, 6 * shScale, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Chakra ready glow
+    // Active Kurama / Buff Aura behind hero
+    if (u.auraTimer > 0) {
+      ctx.save();
+      ctx.globalAlpha = 0.55 + Math.sin(this.time * 16) * 0.2;
+      ctx.fillStyle = u.auraColor || "#ff8c00";
+      ctx.beginPath();
+      ctx.arc(x, y, 28 + Math.sin(this.time * 12) * 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(m.state === "spin" ? m.spinAng : m.tilt);
+    ctx.scale(m.scaleX, m.scaleY);
+
     if (u.chakra >= 100) {
       ctx.strokeStyle = "#fbbf24";
       ctx.lineWidth = 3;
-      ctx.strokeRect(x - size / 2 - 3, y - size / 2 - 3, size + 6, size + 6);
+      ctx.strokeRect(-size / 2 - 3, -size / 2 - 3, size + 6, size + 6);
     }
 
-    // Frame + Portrait
     ctx.fillStyle = rm.bg;
-    ctx.fillRect(x - size / 2 - 2, y - size / 2 - 2, size + 4, size + 4);
+    ctx.fillRect(-size / 2 - 2, -size / 2 - 2, size + 4, size + 4);
     const img = getAvatar(u.id);
     if (img.complete && img.naturalWidth > 0) {
-      ctx.drawImage(img, x - size / 2, y - size / 2, size, size);
+      ctx.drawImage(img, -size / 2, -size / 2, size, size);
     } else {
       ctx.fillStyle = u.hero.color;
-      ctx.fillRect(x - size / 2, y - size / 2, size, size);
+      ctx.fillRect(-size / 2, -size / 2, size, size);
     }
     ctx.strokeStyle = rm.color;
     ctx.lineWidth = 2;
-    ctx.strokeRect(x - size / 2 - 1, y - size / 2 - 1, size + 2, size + 2);
+    ctx.strokeRect(-size / 2 - 1, -size / 2 - 1, size + 2, size + 2);
 
     if (u.hitFlash > 0) {
-      ctx.fillStyle = "rgba(255,255,255,0.65)";
-      ctx.fillRect(x - size / 2, y - size / 2, size, size);
+      ctx.fillStyle = "rgba(255,255,255,0.68)";
+      ctx.fillRect(-size / 2, -size / 2, size, size);
     }
     if (u.shield > 0) {
       ctx.strokeStyle = "#7dd3fc";
       ctx.lineWidth = 2;
-      ctx.strokeRect(x - size / 2 - 3, y - size / 2 - 3, size + 6, size + 6);
+      ctx.strokeRect(-size / 2 - 3, -size / 2 - 3, size + 6, size + 6);
+    }
+    ctx.restore();
+
+    // Active spinning Jutsu Orb held out front during dash/cast!
+    if (u.orbTimer > 0 && u.orbColor) {
+      ctx.fillStyle = u.orbColor;
+      ctx.beginPath();
+      ctx.arc(x + 22, y + 2, 8 + Math.sin(this.time * 30) * 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(x + 22, y + 2, 5, 0, Math.PI * 2);
+      ctx.stroke();
     }
 
-    // HP Bar
+    // HP & Chakra bars track hero smoothly
     this.drawBar(ctx, x - 20, y - 28, 40, 5, u.hp / u.maxHp, "#4ade80");
-    // Chakra Bar
     this.drawBar(ctx, x - 20, y - 22, 40, 3, u.chakra / 100, u.chakra >= 100 ? "#fbbf24" : "#38bdf8");
   }
 
   drawEnemy(ctx, e) {
-    const bob = Math.sin(this.time * 4.5 + e.baseX) * 2.5;
+    const m = e.motion;
     const x = Math.round(e.x);
-    const y = Math.round(e.y + bob);
+    const y = Math.round(e.y - e.z);
     const sc = e.type.scale;
     const w = Math.round(30 * sc);
     const h = Math.round(38 * sc);
 
-    // Ground shadow
+    const shScale = Math.max(0.45, 1 - e.z / 100);
     ctx.fillStyle = "rgba(0,0,0,0.45)";
     ctx.beginPath();
-    ctx.ellipse(x, e.baseY + 20, 16 * sc, 6, 0, 0, Math.PI * 2);
+    ctx.ellipse(x, e.y + 20, 16 * sc * shScale, 6 * shScale, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Procedural pixel enemy shinobi
-    ctx.fillStyle = e.type.body; // Cloak/body
-    ctx.fillRect(x - w / 2, y - h / 6, w, h * 0.65);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(m.tilt);
+    ctx.scale(m.scaleX, m.scaleY);
+
+    ctx.fillStyle = e.type.body;
+    ctx.fillRect(-w / 2, -h / 6, w, h * 0.65);
     if (e.isBoss) {
-      // Akatsuki-style red cloud accent
       ctx.fillStyle = "#ef4444";
-      ctx.fillRect(x - 6, y + 2, 10, 6);
-      ctx.fillRect(x + 4, y + 10, 8, 5);
+      ctx.fillRect(-6, 2, 10, 6);
+      ctx.fillRect(4, 10, 8, 5);
     }
-    // Head
     ctx.fillStyle = "#e2c2a2";
-    ctx.fillRect(x - 10 * sc, y - h / 2, 20 * sc, 16 * sc);
-    // Hair/hood
+    ctx.fillRect(-10 * sc, -h / 2, 20 * sc, 16 * sc);
     ctx.fillStyle = "#1e293b";
-    ctx.fillRect(x - 11 * sc, y - h / 2 - 4, 22 * sc, 8 * sc);
-    // Headband
+    ctx.fillRect(-11 * sc, -h / 2 - 4, 22 * sc, 8 * sc);
     ctx.fillStyle = e.type.band;
-    ctx.fillRect(x - 10 * sc, y - h / 2 + 2, 20 * sc, 4 * sc);
-    // Eyes
+    ctx.fillRect(-10 * sc, -h / 2 + 2, 20 * sc, 4 * sc);
     ctx.fillStyle = e.isBoss ? "#ff2a2a" : "#0f172a";
-    ctx.fillRect(x - 7 * sc, y - h / 2 + 8 * sc, 4 * sc, 3 * sc);
-    ctx.fillRect(x + 1 * sc, y - h / 2 + 8 * sc, 4 * sc, 3 * sc);
+    ctx.fillRect(-7 * sc, -h / 2 + 8 * sc, 4 * sc, 3 * sc);
+    ctx.fillRect(1 * sc, -h / 2 + 8 * sc, 4 * sc, 3 * sc);
 
     if (e.hitFlash > 0) {
       ctx.fillStyle = "rgba(255,255,255,0.65)";
-      ctx.fillRect(x - w / 2, y - h / 2, w, h);
+      ctx.fillRect(-w / 2, -h / 2, w, h);
     }
+    ctx.restore();
 
-    // Boss crown
     if (e.isBoss) {
       ctx.font = "bold 9px 'Press Start 2P', monospace";
       ctx.fillStyle = "#fbbf24";
@@ -824,7 +1508,6 @@ export class BattleEngine {
       ctx.fillText("BOSS", x, y - h / 2 - 14);
     }
 
-    // HP bar
     const bw = e.isBoss ? 52 : 36;
     this.drawBar(ctx, x - bw / 2, y - h / 2 - 10, bw, 5, e.hp / e.maxHp, e.isBoss ? "#ff4d4d" : "#fb7185");
   }
