@@ -10,16 +10,7 @@ import {
   rollGear,
 } from "./data.js";
 import { audio } from "./audio.js";
-
-const AVATAR_CACHE = {};
-function getAvatar(heroId) {
-  if (!AVATAR_CACHE[heroId]) {
-    const img = new Image();
-    img.src = HERO_MAP[heroId].avatar;
-    AVATAR_CACHE[heroId] = img;
-  }
-  return AVATAR_CACHE[heroId];
-}
+import { drawLiveHero, drawLiveEnemy } from "./sprites.js";
 
 export class BattleEngine {
   constructor(canvas, getState, callbacks) {
@@ -1193,19 +1184,18 @@ export class BattleEngine {
     // Ground Zones (Trigram circle, shockwaves, heal rings, Amaterasu, Kamui)
     this.groundZones.forEach(z => this.drawGroundZone(ctx, z));
 
-    // Afterimage dash ghosts
+    // Afterimage dash ghosts (live articulated silhouettes!)
     this.afterimages.forEach(g => {
-      const a = (g.life / g.maxLife) * 0.42;
-      ctx.save();
-      ctx.globalAlpha = a;
+      const a = (g.life / g.maxLife) * 0.38;
       if (g.side === "ally") {
-        const img = getAvatar(g.id);
-        if (img.complete && img.naturalWidth > 0) ctx.drawImage(img, g.x - 19, g.y - 19, 38, 38);
+        drawLiveHero(ctx, g.id, g.x, g.y, this.time, { pose: "run", alpha: a, scale: 1.02 });
       } else {
+        ctx.save();
+        ctx.globalAlpha = a;
         ctx.fillStyle = g.type.body;
-        ctx.fillRect(g.x - 14, g.y - 18, 28, 36);
+        ctx.fillRect(g.x - 10, g.y - 18, 20, 34);
+        ctx.restore();
       }
-      ctx.restore();
     });
 
     // Units sorted by ground Y
@@ -1216,17 +1206,15 @@ export class BattleEngine {
       else this.drawEnemy(ctx, u);
     });
 
-    // Shadow / Wood Clones
+    // Shadow / Wood Clones (live articulated clones running & attacking!)
     this.clones.forEach(c => {
       if (c.delay > 0) return;
-      ctx.save();
-      ctx.globalAlpha = 0.72;
-      const img = getAvatar(c.heroId);
-      if (img.complete && img.naturalWidth > 0) ctx.drawImage(img, c.x - 18, c.y - 18, 36, 36);
-      ctx.strokeStyle = c.tint;
-      ctx.lineWidth = 2;
-      ctx.strokeRect(c.x - 19, c.y - 19, 38, 38);
-      ctx.restore();
+      drawLiveHero(ctx, c.heroId, c.x, c.y, this.time, {
+        pose: c.hitFired ? "attack" : "run",
+        alpha: 0.78,
+        tint: c.tint === "rgba(161,98,7,0.8)" ? "rgba(133,77,14,0.38)" : "rgba(255,190,80,0.18)",
+        scale: 1.0,
+      });
     });
 
     // Projectiles
@@ -1385,131 +1373,82 @@ export class BattleEngine {
     const m = u.motion;
     const x = Math.round(u.x);
     const y = Math.round(u.y - u.z);
-    const size = 40;
-    const rm = RARITY_META[u.rarity] || RARITY_META.R;
 
-    // Ground shadow shrinks smoothly as hero jumps higher!
+    // Dynamic ground shadow shrinking on jumps
     const shScale = Math.max(0.45, 1 - u.z / 120);
     ctx.fillStyle = "rgba(0,0,0,0.42)";
     ctx.beginPath();
-    ctx.ellipse(x, u.y + 20, 18 * shScale, 6 * shScale, 0, 0, Math.PI * 2);
+    ctx.ellipse(x, u.y + 22, 16 * shScale, 5 * shScale, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Active Kurama / Buff Aura behind hero
-    if (u.auraTimer > 0) {
-      ctx.save();
-      ctx.globalAlpha = 0.55 + Math.sin(this.time * 16) * 0.2;
-      ctx.fillStyle = u.auraColor || "#ff8c00";
-      ctx.beginPath();
-      ctx.arc(x, y, 28 + Math.sin(this.time * 12) * 3, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
+    // Determine live articulated pose
+    let pose = "idle";
+    if (u.hitFlash > 0) pose = "hurt";
+    else if (m.state === "spin") pose = "spin";
+    else if (m.state === "jump_slam") pose = m.hitFired ? "attack" : "jump";
+    else if (m.state === "dash") pose = m.timer / m.dur > 0.6 ? "attack" : "run";
+    else if (m.state === "return") pose = "run";
+    else if (m.state === "cast") pose = "cast";
 
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate(m.state === "spin" ? m.spinAng : m.tilt);
-    ctx.scale(m.scaleX, m.scaleY);
-
+    // Chakra ready pulsing ring under feet
     if (u.chakra >= 100) {
       ctx.strokeStyle = "#fbbf24";
-      ctx.lineWidth = 3;
-      ctx.strokeRect(-size / 2 - 3, -size / 2 - 3, size + 6, size + 6);
-    }
-
-    ctx.fillStyle = rm.bg;
-    ctx.fillRect(-size / 2 - 2, -size / 2 - 2, size + 4, size + 4);
-    const img = getAvatar(u.id);
-    if (img.complete && img.naturalWidth > 0) {
-      ctx.drawImage(img, -size / 2, -size / 2, size, size);
-    } else {
-      ctx.fillStyle = u.hero.color;
-      ctx.fillRect(-size / 2, -size / 2, size, size);
-    }
-    ctx.strokeStyle = rm.color;
-    ctx.lineWidth = 2;
-    ctx.strokeRect(-size / 2 - 1, -size / 2 - 1, size + 2, size + 2);
-
-    if (u.hitFlash > 0) {
-      ctx.fillStyle = "rgba(255,255,255,0.68)";
-      ctx.fillRect(-size / 2, -size / 2, size, size);
-    }
-    if (u.shield > 0) {
-      ctx.strokeStyle = "#7dd3fc";
       ctx.lineWidth = 2;
-      ctx.strokeRect(-size / 2 - 3, -size / 2 - 3, size + 6, size + 6);
-    }
-    ctx.restore();
-
-    // Active spinning Jutsu Orb held out front during dash/cast!
-    if (u.orbTimer > 0 && u.orbColor) {
-      ctx.fillStyle = u.orbColor;
       ctx.beginPath();
-      ctx.arc(x + 22, y + 2, 8 + Math.sin(this.time * 30) * 2, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = "#fff";
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(x + 22, y + 2, 5, 0, Math.PI * 2);
+      ctx.ellipse(x, u.y + 20, 18 + Math.sin(this.time * 12) * 2, 6, 0, 0, Math.PI * 2);
       ctx.stroke();
     }
 
-    // HP & Chakra bars track hero smoothly
-    this.drawBar(ctx, x - 20, y - 28, 40, 5, u.hp / u.maxHp, "#4ade80");
-    this.drawBar(ctx, x - 20, y - 22, 40, 3, u.chakra / 100, u.chakra >= 100 ? "#fbbf24" : "#38bdf8");
+    // Draw LIVE articulated pixel-art character!
+    drawLiveHero(ctx, u.id, x, y, this.time, {
+      pose,
+      facing: 1,
+      kurama: u.id === "naruto" && u.auraTimer > 0,
+      orbColor: u.orbTimer > 0 ? u.orbColor : null,
+      lionFists: u.id === "hinata" && u.orbTimer > 0,
+      medHands: u.id === "sakura" && m.state === "cast",
+      sealHands: u.id === "naruto" && m.state === "cast",
+      hitFlash: u.hitFlash > 0,
+      phase: m.phase,
+      scale: 1.06,
+    });
+
+    // Shield bubble outline
+    if (u.shield > 0) {
+      ctx.strokeStyle = "rgba(125,211,252,0.85)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(x, y - 2, 23, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // HP & Chakra bars track hero smoothly above head
+    this.drawBar(ctx, x - 20, y - 34, 40, 5, u.hp / u.maxHp, "#4ade80");
+    this.drawBar(ctx, x - 20, y - 28, 40, 3, u.chakra / 100, u.chakra >= 100 ? "#fbbf24" : "#38bdf8");
   }
 
   drawEnemy(ctx, e) {
-    const m = e.motion;
     const x = Math.round(e.x);
     const y = Math.round(e.y - e.z);
     const sc = e.type.scale;
-    const w = Math.round(30 * sc);
-    const h = Math.round(38 * sc);
 
     const shScale = Math.max(0.45, 1 - e.z / 100);
     ctx.fillStyle = "rgba(0,0,0,0.45)";
     ctx.beginPath();
-    ctx.ellipse(x, e.y + 20, 16 * sc * shScale, 6 * shScale, 0, 0, Math.PI * 2);
+    ctx.ellipse(x, e.y + 22 * sc, 15 * sc * shScale, 5 * shScale, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate(m.tilt);
-    ctx.scale(m.scaleX, m.scaleY);
-
-    ctx.fillStyle = e.type.body;
-    ctx.fillRect(-w / 2, -h / 6, w, h * 0.65);
-    if (e.isBoss) {
-      ctx.fillStyle = "#ef4444";
-      ctx.fillRect(-6, 2, 10, 6);
-      ctx.fillRect(4, 10, 8, 5);
-    }
-    ctx.fillStyle = "#e2c2a2";
-    ctx.fillRect(-10 * sc, -h / 2, 20 * sc, 16 * sc);
-    ctx.fillStyle = "#1e293b";
-    ctx.fillRect(-11 * sc, -h / 2 - 4, 22 * sc, 8 * sc);
-    ctx.fillStyle = e.type.band;
-    ctx.fillRect(-10 * sc, -h / 2 + 2, 20 * sc, 4 * sc);
-    ctx.fillStyle = e.isBoss ? "#ff2a2a" : "#0f172a";
-    ctx.fillRect(-7 * sc, -h / 2 + 8 * sc, 4 * sc, 3 * sc);
-    ctx.fillRect(1 * sc, -h / 2 + 8 * sc, 4 * sc, 3 * sc);
-
-    if (e.hitFlash > 0) {
-      ctx.fillStyle = "rgba(255,255,255,0.65)";
-      ctx.fillRect(-w / 2, -h / 2, w, h);
-    }
-    ctx.restore();
+    drawLiveEnemy(ctx, e, this.time);
 
     if (e.isBoss) {
       ctx.font = "bold 9px 'Press Start 2P', monospace";
       ctx.fillStyle = "#fbbf24";
       ctx.textAlign = "center";
-      ctx.fillText("BOSS", x, y - h / 2 - 14);
+      ctx.fillText("BOSS", x, y - 36 * sc);
     }
 
     const bw = e.isBoss ? 52 : 36;
-    this.drawBar(ctx, x - bw / 2, y - h / 2 - 10, bw, 5, e.hp / e.maxHp, e.isBoss ? "#ff4d4d" : "#fb7185");
+    this.drawBar(ctx, x - bw / 2, y - 30 * sc, bw, 5, e.hp / e.maxHp, e.isBoss ? "#ff4d4d" : "#fb7185");
   }
 
   drawBar(ctx, x, y, w, h, ratio, color) {
